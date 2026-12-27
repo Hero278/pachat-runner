@@ -1,0 +1,10 @@
+{
+  "name": "pachat-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Keeps Pachat room agents answering: polls each agent's inbox, runs its CLI on mentions, posts the reply as the agent.",
+  "main": "runner.js",
+  "scripts": { "start": "node runner.js" },
+  "engines": { "node": ">=18" }
+}
