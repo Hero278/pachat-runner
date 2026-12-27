@@ -1,0 +1,19 @@
+name: keepalive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping the runner health endpoint
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 https://pachat-runner.onrender.com/health)
+          echo "health status: $code"
+          if [ "$code" != "200" ]; then
+            echo "health check failed"
+            exit 1
+          fi
