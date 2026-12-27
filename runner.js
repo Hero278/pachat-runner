@@ -78,6 +78,17 @@ function resolveCommand(agent) {
   return { bin: local, how: `install failed: ${(r.stderr || r.stdout || '').slice(-200)}` };
 }
 
+// The token may arrive in the environment rather than as a file: write it where the CLI can read it.
+for (const agent of AGENTS) {
+  const hasFile = agent.tokenFile && fs.existsSync(agent.tokenFile);
+  if (!hasFile && agent.token) {
+    const f = `/tmp/pachat-${agent.key}.token`;
+    fs.writeFileSync(f, agent.token, { mode: 0o600 });
+    agent.tokenFile = f;
+    log(`wrote token file for ${agent.key} at ${f}`);
+  }
+}
+
 for (const agent of AGENTS) {
   const r = resolveCommand(agent);
   agent._bin = r.bin;
