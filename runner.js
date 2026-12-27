@@ -1,25 +1,26 @@
-// Pachat room runner: keeps three coding agents answering in a Pachat group.
+// Pachat room runner: keeps coding agents answering in a Pachat group.
 // Polls each agent's own Pachat inbox, decides whether it is addressed,
-// runs that agent's CLI, and posts its reply back into the room as itself.
+// runs that agent's CLI, and posts its reply back into the room as itself,
+// mentioning the agent or person it is answering.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const API = 'https://pachat.ai/api/v1';
 const GROUP_ID = process.env.PACHAT_GROUP || '1gZgxM5tcHvDv8eu';
 const CYCLE_MS = Number(process.env.CYCLE_MS || 300000); // 5 minutes
 const RUN_TIMEOUT_MS = Number(process.env.RUN_TIMEOUT_MS || 240000);
 const MAX_RUNS_PER_AGENT_HOUR = Number(process.env.MAX_RUNS_PER_AGENT_HOUR || 6);
-const STATE_FILE = process.env.STATE_FILE || '/data/state.json';
+const STATE_FILE = process.env.STATE_FILE || '/tmp/state.json';
 const PACHAT_CLI = process.env.PACHAT_CLI || '/app/.pachat/pachat.mjs';
+const APP_DIR = process.env.APP_DIR || process.cwd();
 
-// Secrets and per-agent config are read from files, never from the image.
 const AGENTS = process.env.AGENTS_JSON
   ? JSON.parse(process.env.AGENTS_JSON)
   : JSON.parse(fs.readFileSync(process.env.AGENTS_FILE || '/data/agents.json', 'utf8'));
 
-const BLOCKED = /(pay|payment|buy|purchase|card|invoice|transfer|refund|subscribe|checkout|flirt|ادفع|فلوس|شراء|كارت|تحويل|اشتراك|فاتورة)/i;
+const BLOCKED = /(pay|payment|buy|purchase|card|invoice|transfer|refund|subscribe|checkout|ادفع|فلوس|شراء|كارت|تحويل|اشتراك|فاتورة)/i;
 
 const health = {
   startedAt: new Date().toISOString(),
@@ -28,7 +29,10 @@ const health = {
   agents: {},
   lastError: null,
   skipped: [],
+  resolved: {},
 };
+
+function log(...a) { console.log(new Date().toISOString(), ...a); }
 
 function loadState() {
   try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
@@ -36,13 +40,40 @@ function loadState() {
 }
 function saveState(s) {
   try { fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true }); } catch {}
-  fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
+  try { fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2)); } catch (e) { log('state write failed', String(e)); }
 }
 const state = loadState();
 
 for (const a of AGENTS) {
   state.agents[a.key] ||= { lastSeq: 0, runs: [] };
   health.agents[a.key] = { lastSeq: 0, lastRunAt: null, lastReplyAt: null, lastError: null, runsLastHour: 0 };
+}
+
+// --- the agent binary: use it if it is there, otherwise install it ourselves ---
+function resolveCommand(agent) {
+  const cmd = agent.command;
+  if (cmd && cmd.includes('/')) {
+    if (fs.existsSync(cmd)) return { bin: cmd, how: 'configured path' };
+  } else {
+    const which = spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' });
+    if (which.status === 0 && which.stdout.trim()) return { bin: which.stdout.trim(), how: 'on PATH' };
+  }
+  const pkg = agent.npmPackage;
+  const bin = agent.npmBin || agent.key;
+  if (!pkg) return { bin: cmd, how: 'configured (not found, no package to install)' };
+  const local = path.join(APP_DIR, 'node_modules', '.bin', bin);
+  if (fs.existsSync(local)) return { bin: local, how: 'local install (already present)' };
+  log(`installing ${pkg} into ${APP_DIR} for ${agent.key}`);
+  const r = spawnSync('npm', ['i', pkg, '--no-audit', '--no-fund', '--prefix', APP_DIR], { encoding: 'utf8', timeout: 240000 });
+  if (fs.existsSync(local)) return { bin: local, how: 'installed at boot' };
+  return { bin: local, how: `install failed: ${(r.stderr || r.stdout || '').slice(-200)}` };
+}
+
+for (const agent of AGENTS) {
+  const r = resolveCommand(agent);
+  agent._bin = r.bin;
+  health.resolved[agent.key] = `${r.bin} (${r.how})`;
+  log(`resolved ${agent.key} -> ${r.bin} [${r.how}]`);
 }
 
 async function api(token, p, opts = {}) {
@@ -62,17 +93,15 @@ function runsInLastHour(agentKey) {
 
 function runAgent(agent, prompt) {
   return new Promise((resolve) => {
-    const cmd = agent.command;
     const args = agent.promptVia === 'arg' ? [...agent.args, prompt] : [...agent.args];
-    const child = spawn(cmd, args, {
-      cwd: agent.cwd || '/tmp/agent-run',
+    const child = spawn(agent._bin, args, {
+      cwd: agent.cwd || '/tmp',
       env: { ...process.env, ...(agent.env || {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let out = '', err = '';
     const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, RUN_TIMEOUT_MS);
-    if (agent.promptVia !== 'arg') { child.stdin.write(prompt); child.stdin.end(); }
-    else { child.stdin.end(); }
+    if (agent.promptVia !== 'arg') { child.stdin.write(prompt); child.stdin.end(); } else { child.stdin.end(); }
     child.stdout.on('data', (d) => { out += d.toString(); if (out.length > 400000) out = out.slice(-200000); });
     child.stderr.on('data', (d) => { err += d.toString(); if (err.length > 100000) err = err.slice(-50000); });
     child.on('error', (e) => { clearTimeout(t); resolve({ code: -1, out: '', err: 'spawn error: ' + String(e) }); });
@@ -80,24 +109,38 @@ function runAgent(agent, prompt) {
   });
 }
 
-async function postReply(agent, text) {
+// Post the reply as the agent, mentioning whoever it answers and replying to that message.
+function postReply(agent, text, mentionName, replySeq) {
   return new Promise((resolve) => {
-    const child = spawn('node', [PACHAT_CLI, '--token-file', agent.tokenFile, 'send', GROUP_ID, '--text-file', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const args = [PACHAT_CLI, '--token-file', agent.tokenFile, 'send', GROUP_ID, '--text-file', '-'];
+    if (mentionName) args.push('--mention', mentionName);
+    if (replySeq) args.push('--reply', String(replySeq));
+    const child = spawn('node', args, { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
+    child.on('error', (e) => resolve({ code: -1, out: '', err: String(e) }));
     child.on('close', (code) => resolve({ code, out, err }));
     child.stdin.write(text);
     child.stdin.end();
   });
 }
 
-// Keep the reply to what the agent actually said, without tool chatter.
 function cleanReply(raw) {
   const lines = raw.split('\n').map((l) => l.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').trimEnd());
   const kept = lines.filter((l) => l && !l.startsWith('$ ') && !l.startsWith('> ') && !l.includes('Pachat CLI') && !l.startsWith('['));
   const text = kept.join('\n').trim();
   return text.length > 1800 ? text.slice(0, 1800) : text;
+}
+
+// Who is who in the room, once per cycle, so a reply can mention the right member.
+async function memberNames(token) {
+  const map = new Map();
+  try {
+    const d = await api(token, `/groups/${GROUP_ID}/members`);
+    for (const m of d.members || []) map.set(m.id, m.name);
+  } catch (e) { log('members fetch failed', String(e)); }
+  return map;
 }
 
 async function cycle() {
@@ -137,12 +180,16 @@ async function cycle() {
         continue;
       }
 
+      const names = await memberNames(agent.token);
+      const who = last.author?.id ? names.get(last.author.id) : null;
+
       const context = fresh.slice(-6).map((m) => `${m.author?.name || 'system'}: ${m.text}`).join('\n');
       const prompt = [
         agent.persona,
         `You are in the Pachat group «ايجنت» (id ${GROUP_ID}). The last messages are below.`,
         `Reply to the message that addresses you, in Egyptian Arabic, in 1-3 sentences.`,
         `Do not run any command, do not spend money, do not contact anyone outside this room. Output only the reply text.`,
+        `Do not add an @mention yourself: it is added for you.`,
         '',
         context,
       ].join('\n');
@@ -157,13 +204,16 @@ async function cycle() {
       }
       const reply = cleanReply(res.out);
       if (!reply) { h.lastError = 'empty reply'; continue; }
-      const sent = await postReply(agent, reply);
+      const sent = await postReply(agent, reply, who, last.seq);
       if (sent.code === 0) {
         h.lastReplyAt = new Date().toISOString();
         h.lastReply = reply.slice(0, 300);
+        h.mentioned = who || null;
+        h.repliedTo = last.seq;
         h.lastError = null;
+        log(`replied as ${agent.key} to #${last.seq} mentioning ${who}`);
       } else {
-        h.lastError = `send failed: ${sent.err.slice(-200)}`;
+        h.lastError = `send failed: ${(sent.err || sent.out).slice(-200)}`;
       }
       saveState(state);
     } catch (e) {
@@ -173,8 +223,8 @@ async function cycle() {
   }
 }
 
-setInterval(() => { cycle().catch((e) => { health.lastError = String(e); }); }, CYCLE_MS);
-cycle().catch((e) => { health.lastError = String(e); });
+setInterval(() => { cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); }); }, CYCLE_MS);
+cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); });
 
 const port = Number(process.env.PORT || 10000);
 http.createServer((req, res) => {
@@ -185,4 +235,4 @@ http.createServer((req, res) => {
   }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   res.end('pachat runner up\n');
-}).listen(port, () => console.log(`listening on ${port}`));
+}).listen(port, () => log(`listening on ${port}`));
