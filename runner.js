@@ -205,6 +205,10 @@ async function cycle() {
 
       if (!addressed.length) continue;
       const last = addressed[addressed.length - 1];
+      health.instructions = (health.instructions || []).concat(addressed.map((m) => ({
+        at: new Date().toISOString(), agent: agent.key, seq: m.seq,
+        from: m.author?.name || 'unknown', text: (m.text || '').slice(0, 300),
+      }))).slice(-25);
       if (BLOCKED.test(last.text || '')) {
         health.skipped.push({ agent: agent.key, seq: last.seq, reason: 'money-or-external' });
         continue;
@@ -221,9 +225,12 @@ async function cycle() {
       const prompt = [
         agent.persona,
         `You are in the Pachat group «ايجنت» (id ${GROUP_ID}). The last messages are below.`,
-        `Reply to the message that addresses you, in Egyptian Arabic, in 1-3 sentences.`,
-        `Do not run any command, do not spend money, do not contact anyone outside this room. Output only the reply text.`,
-        `Do not add an @mention yourself: it is added for you.`,
+        `Answer in Egyptian Arabic. Rules, in order:`,
+        `1. If the message asks for work you can do here, do it now with your tools and put the actual result in your reply - the text, the file content, the answer. Not a plan, not an intention.`,
+        `2. If you cannot do it in this one run, say in one line what you cannot do and why. Never say you will do something later.`,
+        `3. Keep it short: 1-4 sentences, or the work itself.`,
+        `Do not spend money, do not contact anyone outside this room, do not add an @mention yourself - it is added for you.`,
+        `Output only the reply text.`,
         '',
         context,
       ].join('\n');
