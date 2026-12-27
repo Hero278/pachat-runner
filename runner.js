@@ -163,6 +163,20 @@ async function memberNames(token) {
   return map;
 }
 
+// On a fresh start, begin from the room's current position: a restart must not re-answer old messages.
+async function primeState() {
+  for (const agent of AGENTS) {
+    const st = state.agents[agent.key];
+    if (st.lastSeq) continue;
+    try {
+      const inbox = await api(agent.token, '/inbox?since=0');
+      const group = (inbox.groups || []).find((g) => g.id === GROUP_ID);
+      if (group && group.lastSeq) { st.lastSeq = group.lastSeq; log(`primed ${agent.key} at seq ${st.lastSeq}`); }
+    } catch (e) { log('prime failed', String(e)); }
+  }
+  saveState(state);
+}
+
 async function cycle() {
   health.lastCycleAt = new Date().toISOString();
   health.cycles++;
@@ -243,7 +257,7 @@ async function cycle() {
   }
 }
 
-setInterval(() => { cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); }); }, CYCLE_MS);
+setInterval(() => { primeState().then(() => cycle()).catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); }); }, CYCLE_MS);
 cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); });
 
 // Keep the free instance awake: call our own /health on a timer.
