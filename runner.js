@@ -50,6 +50,9 @@ for (const a of AGENTS) {
 }
 
 // --- the agent binary: use it if it is there, otherwise install it ourselves ---
+// Known CLIs: if the configured path is missing, these are the packages that provide them.
+const KNOWN = { opencode: { pkg: 'opencode-ai', bin: 'opencode' }, kilo: { pkg: '@kilocode/cli', bin: 'kilo' } };
+
 function resolveCommand(agent) {
   const cmd = agent.command;
   if (cmd && cmd.includes('/')) {
@@ -58,8 +61,9 @@ function resolveCommand(agent) {
     const which = spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' });
     if (which.status === 0 && which.stdout.trim()) return { bin: which.stdout.trim(), how: 'on PATH' };
   }
-  const pkg = agent.npmPackage;
-  const bin = agent.npmBin || agent.key;
+  const known = KNOWN[agent.key] || {};
+  const pkg = agent.npmPackage || known.pkg;
+  const bin = agent.npmBin || known.bin || agent.key;
   if (!pkg) return { bin: cmd, how: 'configured (not found, no package to install)' };
   const local = path.join(APP_DIR, 'node_modules', '.bin', bin);
   if (fs.existsSync(local)) return { bin: local, how: 'local install (already present)' };
