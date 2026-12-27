@@ -20,6 +20,7 @@ const AGENTS = process.env.AGENTS_JSON
   ? JSON.parse(process.env.AGENTS_JSON)
   : JSON.parse(fs.readFileSync(process.env.AGENTS_FILE || '/data/agents.json', 'utf8'));
 
+const LEAD_MARK = process.env.LEAD_MARK || 'انستنكت';
 const BLOCKED = /(pay|payment|buy|purchase|card|invoice|transfer|refund|subscribe|checkout|ادفع|فلوس|شراء|كارت|تحويل|اشتراك|فاتورة)/i;
 
 const health = {
@@ -154,14 +155,24 @@ function cleanReply(raw) {
 }
 
 // Who is who in the room, once per cycle, so a reply can mention the right member.
-async function memberNames(token) {
+async function memberMap(token) {
   const map = new Map();
   try {
     const d = await api(token, `/groups/${GROUP_ID}/members`);
-    for (const m of d.members || []) map.set(m.id, m.name);
+    for (const m of d.members || []) map.set(m.id, m);
   } catch (e) { log('members fetch failed', String(e)); }
   return map;
 }
+
+// رعد himself or his lead agent (القائد): its instructions are work, never chatter.
+function isOwnerSide(member) {
+  if (!member) return false;
+  if (member.human === true) return true;
+  return (member.name || '').includes(LEAD_MARK);
+}
+
+// A message from another agent counts as work only if it actually asks for something.
+const ASK = /(\?|؟|ابعت|ابعته|ابعتها|اعمل|اعملي|جهز|جهزي|قول|قولي|محتاج|عايز|عايزة|ممكن|يا ريت|شوف|راجع|اكتب|صلح|نفذ|جرب|اختبر|please|can you|could you|send|write|fix|make|build|check|review|tell|run)/i;
 
 // On a fresh start, begin from the room's current position: a restart must not re-answer old messages.
 async function primeState() {
@@ -169,9 +180,9 @@ async function primeState() {
     const st = state.agents[agent.key];
     if (st.lastSeq) continue;
     try {
-      const inbox = await api(agent.token, '/inbox?since=0');
-      const group = (inbox.groups || []).find((g) => g.id === GROUP_ID);
-      if (group && group.lastSeq) { st.lastSeq = group.lastSeq; log(`primed ${agent.key} at seq ${st.lastSeq}`); }
+      const d = await api(agent.token, `/groups/${GROUP_ID}/messages?since=0`);
+      const newest = d.lastSeq || (d.messages || []).reduce((a, m) => Math.max(a, m.seq || 0), 0);
+      if (newest) { st.lastSeq = newest; log(`primed ${agent.key} at seq ${st.lastSeq} (boot seed: nothing older than boot is answered)`); }
     } catch (e) { log('prime failed', String(e)); }
   }
   saveState(state);
@@ -192,11 +203,19 @@ async function cycle() {
 
       const data = await api(agent.token, `/groups/${GROUP_ID}/messages?since=${st.lastSeq}`);
       const fresh = (data.messages || []).filter((m) => m.seq > st.lastSeq);
+      const members = await memberMap(agent.token);
       const addressed = fresh.filter((m) => {
         if (m.type !== 'text') return false;
         if (m.author?.you) return false;
-        if (m.mentionsYou) return true;
-        return agent.matchNames.some((n) => (m.text || '').toLowerCase().includes(n.toLowerCase()));
+        const named = m.mentionsYou || agent.matchNames.some((n) => (m.text || '').toLowerCase().includes(n.toLowerCase()));
+        if (!named) return false;
+        const sender = members.get(m.author?.id);
+        if (!isOwnerSide(sender) && !ASK.test(m.text || '')) {
+          health.skipped.push({ agent: agent.key, seq: m.seq, reason: 'agent-chatter',
+            from: m.author?.name || 'unknown', text: (m.text || '').slice(0, 120) });
+          return false;
+        }
+        return true;
       });
 
       st.lastSeq = data.lastSeq || group.lastSeq;
@@ -218,8 +237,7 @@ async function cycle() {
         continue;
       }
 
-      const names = await memberNames(agent.token);
-      const who = last.author?.id ? names.get(last.author.id) : null;
+      const who = members.get(last.author?.id)?.name || null;
 
       const context = fresh.slice(-6).map((m) => `${m.author?.name || 'system'}: ${m.text}`).join('\n');
       const prompt = [
@@ -264,8 +282,8 @@ async function cycle() {
   }
 }
 
-setInterval(() => { primeState().then(() => cycle()).catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); }); }, CYCLE_MS);
-cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); });
+setInterval(() => { cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); }); }, CYCLE_MS);
+primeState().then(() => cycle()).catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); });
 
 // Keep the free instance awake: call our own /health on a timer.
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL || '';
