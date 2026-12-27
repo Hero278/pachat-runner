@@ -53,23 +53,28 @@ for (const a of AGENTS) {
 // Known CLIs: if the configured path is missing, these are the packages that provide them.
 const KNOWN = { opencode: { pkg: 'opencode-ai', bin: 'opencode' }, kilo: { pkg: '@kilocode/cli', bin: 'kilo' } };
 
+function isExecutableFile(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
+
 function resolveCommand(agent) {
   const cmd = agent.command;
-  if (cmd && cmd.includes('/')) {
-    if (fs.existsSync(cmd)) return { bin: cmd, how: 'configured path' };
-  } else {
+  // A configured path only wins if it is a real, working file (not a broken symlink).
+  if (cmd && cmd.includes('/') && isExecutableFile(cmd)) return { bin: cmd, how: 'configured path' };
+  if (cmd && !cmd.includes('/')) {
     const which = spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' });
     if (which.status === 0 && which.stdout.trim()) return { bin: which.stdout.trim(), how: 'on PATH' };
   }
+  // Otherwise install the CLI into the app's own directory and use that copy.
   const known = KNOWN[agent.key] || {};
   const pkg = agent.npmPackage || known.pkg;
   const bin = agent.npmBin || known.bin || agent.key;
   if (!pkg) return { bin: cmd, how: 'configured (not found, no package to install)' };
   const local = path.join(APP_DIR, 'node_modules', '.bin', bin);
-  if (fs.existsSync(local)) return { bin: local, how: 'local install (already present)' };
+  if (isExecutableFile(local)) return { bin: local, how: 'local install (already present)' };
   log(`installing ${pkg} into ${APP_DIR} for ${agent.key}`);
   const r = spawnSync('npm', ['i', pkg, '--no-audit', '--no-fund', '--prefix', APP_DIR], { encoding: 'utf8', timeout: 240000 });
-  if (fs.existsSync(local)) return { bin: local, how: 'installed at boot' };
+  if (isExecutableFile(local)) return { bin: local, how: 'installed at boot' };
   return { bin: local, how: `install failed: ${(r.stderr || r.stdout || '').slice(-200)}` };
 }
 
