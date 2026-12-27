@@ -246,6 +246,15 @@ async function cycle() {
 setInterval(() => { cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); }); }, CYCLE_MS);
 cycle().catch((e) => { health.lastError = String(e); log('cycle failed', String(e)); });
 
+// Keep the free instance awake: call our own /health on a timer.
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL || '';
+if (SELF_URL) {
+  setInterval(() => {
+    fetch(`${SELF_URL}/health`).then((r) => log('self-ping', r.status)).catch((e) => log('self-ping failed', String(e)));
+  }, 10 * 60 * 1000);
+  log(`self-ping every 10 min at ${SELF_URL}/health`);
+}
+
 const port = Number(process.env.PORT || 10000);
 http.createServer((req, res) => {
   if (req.url?.startsWith('/health')) {
