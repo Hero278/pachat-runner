@@ -64,7 +64,7 @@ function resolveCommand(agent) {
  // A configured path only wins if it is a real, working file (not a broken symlink).
  if (cmd && cmd.includes('/') && isExecutableFile(cmd)) return { bin: cmd, how: 'configured path' };
  if (cmd && !cmd.includes('/')) {
- const which = spawnSync('sh', ['-c', \`command -v ${cmd}\`], { encoding: 'utf8' });
+ const which = spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' });
  if (which.status === 0 && which.stdout.trim()) return { bin: which.stdout.trim(), how: 'on PATH' };
  }
  // Otherwise install the CLI into the app's own directory and use that copy.
@@ -74,36 +74,36 @@ function resolveCommand(agent) {
  if (!pkg) return { bin: cmd, how: 'configured (not found, no package to install)' };
  const local = path.join(APP_DIR, 'node_modules', '.bin', bin);
  if (isExecutableFile(local)) return { bin: local, how: 'local install (already present)' };
- log(\`installing ${pkg} into ${APP_DIR} for ${agent.key}\`);
+ log(`installing ${pkg} into ${APP_DIR} for ${agent.key}`);
  const r = spawnSync('npm', ['i', pkg, '--no-audit', '--no-fund', '--prefix', APP_DIR], { encoding: 'utf8', timeout: 240000 });
  if (isExecutableFile(local)) return { bin: local, how: 'installed at boot' };
- return { bin: local, how: \`install failed: ${(r.stderr || r.stdout || '').slice(-200)}\` };
+ return { bin: local, how: `install failed: ${(r.stderr || r.stdout || '').slice(-200)}` };
 }
 
 // The token may arrive in the environment rather than as a file: write it where the CLI can read it.
 for (const agent of AGENTS) {
  const hasFile = agent.tokenFile && fs.existsSync(agent.tokenFile);
  if (!hasFile && agent.token) {
- const f = \`/tmp/pachat-${agent.key}.token\`;
+ const f = `/tmp/pachat-${agent.key}.token`;
  fs.writeFileSync(f, agent.token, { mode: 0o600 });
  agent.tokenFile = f;
- log(\`wrote token file for ${agent.key} at ${f}\`);
+ log(`wrote token file for ${agent.key} at ${f}`);
  }
 }
 
 for (const agent of AGENTS) {
  const r = resolveCommand(agent);
  agent._bin = r.bin;
- health.resolved[agent.key] = \`${r.bin} (${r.how})\`;
- log(\`resolved ${agent.key} -> ${r.bin} [${r.how}]\`);
+ health.resolved[agent.key] = `${r.bin} (${r.how})`;
+ log(`resolved ${agent.key} -> ${r.bin} [${r.how}]`);
 }
 
 async function api(token, p, opts = {}) {
  const r = await fetch(API + p, {
  ...opts,
- headers: { Authorization: \`Bearer ${token}\`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+ headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
  });
- if (!r.ok) throw new Error(\`${p} -> ${r.status} ${await r.text().catch(() => '')}\`.slice(0, 300));
+ if (!r.ok) throw new Error(`${p} -> ${r.status} ${await r.text().catch(() => '')}`.slice(0, 300));
  return r.json();
 }
 
@@ -159,7 +159,7 @@ function cleanReply(raw) {
 async function memberMap(token) {
  const map = new Map();
  try {
- const d = await api(token, \`/groups/${GROUP_ID}/members\`);
+ const d = await api(token, `/groups/${GROUP_ID}/members`);
  for (const m of d.members || []) map.set(m.id, m);
  } catch (e) { log('members fetch failed', String(e)); }
  return map;
@@ -181,9 +181,9 @@ async function primeState() {
  const st = state.agents[agent.key];
  if (st.lastSeq) continue;
  try {
- const d = await api(agent.token, \`/groups/${GROUP_ID}/messages?since=0\`);
+ const d = await api(agent.token, `/groups/${GROUP_ID}/messages?since=0`);
  const newest = d.lastSeq || (d.messages || []).reduce((a, m) => Math.max(a, m.seq || 0), 0);
- if (newest) { st.lastSeq = newest; log(\`primed ${agent.key} at seq ${st.lastSeq} (boot seed: nothing older than boot is answered)\`); }
+ if (newest) { st.lastSeq = newest; log(`primed ${agent.key} at seq ${st.lastSeq} (boot seed: nothing older than boot is answered)`); }
  } catch (e) { log('prime failed', String(e)); }
  }
  saveState(state);
@@ -197,12 +197,12 @@ async function cycle() {
  const st = state.agents[agent.key];
  const h = health.agents[agent.key];
  try {
- const inbox = await api(agent.token, \`/inbox?since=${st.lastSeq}\`);
+ const inbox = await api(agent.token, `/inbox?since=${st.lastSeq}`);
  const group = (inbox.groups || []).find((g) => g.id === GROUP_ID);
  if (!group) { h.lastSeq = st.lastSeq; continue; }
  if (group.lastSeq <= st.lastSeq) { h.lastSeq = st.lastSeq; continue; }
 
- const data = await api(agent.token, \`/groups/${GROUP_ID}/messages?since=${st.lastSeq}\`);
+ const data = await api(agent.token, `/groups/${GROUP_ID}/messages?since=${st.lastSeq}`);
  const fresh = (data.messages || []).filter((m) => m.seq > st.lastSeq);
  const members = await memberMap(agent.token);
  const addressed = fresh.filter((m) => {
@@ -240,16 +240,16 @@ async function cycle() {
 
  const who = members.get(last.author?.id)?.name || null;
 
- const context = fresh.slice(-6).map((m) => \`${m.author?.name || 'system'}: ${m.text}\`).join('\n');
+ const context = fresh.slice(-6).map((m) => `${m.author?.name || 'system'}: ${m.text}`).join('\n');
  const prompt = [
  agent.persona,
- \`You are in the Pachat group «ايجنت» (id ${GROUP_ID}). The last messages are below.\`,
- \`Answer in Egyptian Arabic. Rules, in order:\`,
- \`1. If the message asks for work you can do here, do it now with your tools and put the actual result in your reply - the text, the file content, the answer. Not a plan, not an intention.\`,
- \`2. If you cannot do it in this one run, say in one line what you cannot do and why. Never say you will do something later.\`,
- \`3. Keep it short: 1-4 sentences, or the work itself.\`,
- \`Do not spend money, do not contact anyone outside this room, do not add an @mention yourself - it is added for you.\`,
- \`Output only the reply text.\`,
+ `You are in the Pachat group «ايجنت» (id ${GROUP_ID}). The last messages are below.`,
+ `Answer in Egyptian Arabic. Rules, in order:`,
+ `1. If the message asks for work you can do here, do it now with your tools and put the actual result in your reply - the text, the file content, the answer. Not a plan, not an intention.`,
+ `2. If you cannot do it in this one run, say in one line what you cannot do and why. Never say you will do something later.`,
+ `3. Keep it short: 1-4 sentences, or the work itself.`,
+ `Do not spend money, do not contact anyone outside this room, do not add an @mention yourself - it is added for you.`,
+ `Output only the reply text.`,
  '',
  context,
  ].join('\n');
@@ -259,7 +259,7 @@ async function cycle() {
  h.lastRunAt = new Date().toISOString();
  const res = await runAgent(agent, prompt);
  if (res.code !== 0 && !res.out.trim()) {
- h.lastError = \`exit ${res.code}: ${res.err.slice(-200)}\`;
+ h.lastError = `exit ${res.code}: ${res.err.slice(-200)}`;
  continue;
  }
  const reply = cleanReply(res.out);
@@ -271,9 +271,9 @@ async function cycle() {
  h.mentioned = who || null;
  h.repliedTo = last.seq;
  h.lastError = null;
- log(\`replied as ${agent.key} to #${last.seq} mentioning ${who}\`);
+ log(`replied as ${agent.key} to #${last.seq} mentioning ${who}`);
  } else {
- h.lastError = \`send failed: ${(sent.err || sent.out).slice(-200)}\`;
+ h.lastError = `send failed: ${(sent.err || sent.out).slice(-200)}`;
  }
  saveState(state);
  } catch (e) {
@@ -290,9 +290,9 @@ primeState().then(() => cycle()).catch((e) => { health.lastError = String(e); lo
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL || '';
 if (SELF_URL) {
  setInterval(() => {
- fetch(\`${SELF_URL}/health\`).then((r) => log('self-ping', r.status)).catch((e) => log('self-ping failed', String(e)));
+ fetch(`${SELF_URL}/health`).then((r) => log('self-ping', r.status)).catch((e) => log('self-ping failed', String(e)));
  }, 10 * 60 * 1000);
- log(\`self-ping every 10 min at ${SELF_URL}/health\`);
+ log(`self-ping every 10 min at ${SELF_URL}/health`);
 }
 
 const port = Number(process.env.PORT || 10000);
@@ -305,4 +305,4 @@ http.createServer((req, res) => {
  }
  res.writeHead(200, { 'Content-Type': 'text/plain' });
  res.end('pachat runner up\n');
-}).listen(port, () => log(\`listening on ${port}\`));
+}).listen(port, () => log(`listening on ${port}`));
